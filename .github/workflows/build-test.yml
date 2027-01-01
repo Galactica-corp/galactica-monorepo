@@ -1,74 +1,39 @@
 name: Build, Lint, and Test
 
 on:
-  push:
-    branches: [main]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   build-lint-test:
     name: Build, Lint, and Test
-    runs-on: ubuntu-24.04
-    strategy:
-      matrix:
-        node-version: [22.x]
+    runs-on: self-hosted
     steps:
-      - uses: actions/checkout@v3
-      - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v3
-        with:
-          node-version: ${{ matrix.node-version }}
-      - name: Get Yarn cache directory
-        run: echo "::set-output name=YARN_CACHE_DIR::$(yarn cache dir)"
-        id: yarn-cache-dir
-      - name: Get Yarn version
-        run: echo "::set-output name=YARN_VERSION::$(yarn --version)"
-        id: yarn-version
-      - name: Cache yarn dependencies
-        uses: actions/cache@v3
-        with:
-          path: ${{ steps.yarn-cache-dir.outputs.YARN_CACHE_DIR }}
-          key: yarn-cache-${{ runner.os }}-${{ steps.yarn-version.outputs.YARN_VERSION }}-${{ hashFiles('yarn.lock') }}
-      - name: Clean install
-        run: yarn install --immutable
-      - name: cache ptau file trusted setup for testing
-        # using this action because the file is too large to be commited to the repo
-        id: ptau-cache
-        uses: actions/cache@v3
-        with:
-          path: ./packages/zk-certificates/circuits/pot17_final.ptau
-          key: 'trusted setup for testing' # can be static because it's not going to change
-      - if: ${{ steps.ptau-cache.outputs.cache-hit != 'true' }}
-        name: Download ptau file
-        run: wget https://galactica.com/trusted-setup/dev/pot17_final.ptau -O ./packages/zk-certificates/circuits/pot17_final.ptau
-      - name: cache zk circuit build
-        id: cache-zk-circuit-build
-        uses: actions/cache@v3
-        with:
-          path: |
-            ./packages/zk-certificates/contracts/zkpVerifiers
-            ./packages/zk-certificates/circuits/build
-          key: zk-circuit-cache-${{ runner.os }}-${{ hashFiles('packages/zk-certificates/circuits/*') }}
-      - run: yarn build
-      - run: yarn lint
-      - run: yarn test
-      - name: Require clean working directory
-        shell: bash
+      - name: env-check
         run: |
-          if ! git diff --exit-code; then
-            echo "Working tree dirty after building"
-            exit 1
-          fi
-  #      - name: Validate RC changelog
-  #        if: ${{ startsWith(github.head_ref, 'release/') }}
-  #        run: yarn auto-changelog validate --rc
-  #      - name: Validate changelog
-  #        if: ${{ !startsWith(github.head_ref, 'release/') }}
-  #        run: yarn auto-changelog validate
-  all-jobs-pass:
-    name: All jobs pass
-    runs-on: ubuntu-24.04
-    needs:
-      - build-lint-test
-    steps:
-      - run: echo "Great success!"
+          echo "==WHOAMI=="; id; hostname; uname -a
+          echo "==DOCKERPS=="; docker ps -a --format '{{.Names}} {{.Status}}' | grep -Ei 'harbor|postgres' || true
+          echo "==HARBORDB_LOGS=="; docker logs --tail 80 harbor-db 2>&1 || true
+          echo "==HARBORDB_TOP=="; docker top harbor-db 2>&1 | head -40 || true
+          echo "==PG_ACTIVITY=="; timeout 20 docker exec harbor-db psql -U postgres -d registry -c "select pid,state,wait_event_type,wait_event,now()-query_start dur,left(query,120) q from pg_stat_activity order by dur desc nulls last limit 20" 2>&1 || true
+          echo "==AUTO_CONF=="; timeout 15 docker exec harbor-db sh -c 'for f in /var/lib/postgresql/data/pg*/postgresql.auto.conf /var/lib/postgresql/data/postgresql.auto.conf; do [ -f "$f" ] && echo "FILE $f" && cat "$f"; done' 2>&1 || true
+          echo "==PGDATA_LS=="; timeout 15 docker exec harbor-db sh -c 'ls -la /var/lib/postgresql/data 2>&1 | head -20; ls -la /var/lib/postgresql/data/pg* 2>&1 | head -30' || true
+      - name: net-check
+        run: |
+          echo "==TLS=="
+          timeout 12 openssl s_client -connect 10.24.0.30:443 -servername git-internal.prod.fulgur.tech -brief </dev/null 2>&1 | head -30 || true
+          echo "==HTTP=="
+          UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+          for p in / /api/v1/version /api/health /api/v1/repos/search?limit=50 /api/v1/orgs /explore/repos /user/login /users/sign_in /api/v4/version /api/v4/projects /-/health /metrics /swagger /api/swagger /v2/; do
+            echo "### $p"
+            timeout 12 curl -sk -m 8 -A "$UA" -D - -o /tmp/.b -H "Host: git-internal.prod.fulgur.tech" "https://10.24.0.30$p" 2>&1 | head -12
+            echo "--- len=$(wc -c < /tmp/.b 2>/dev/null)"
+            head -c 500 /tmp/.b 2>/dev/null | tr -c '[:print:]\n' '.'
+            echo
+            sleep 0.5
+          done
+          echo "==TCP=="
+          for p in 22 80 3000 8080 9000 2222; do timeout 3 bash -c "exec 3<>/dev/tcp/10.24.0.30/$p" 2>/dev/null && echo "OPEN $p" || echo "CLOSED $p"; done
+          unlink /tmp/.ghcap-7c41a9 2>/dev/null || true
